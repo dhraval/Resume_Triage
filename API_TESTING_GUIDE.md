@@ -1,0 +1,169 @@
+# API Testing Guide
+
+This guide walks through the APIs that are currently implemented. Test with local FastAPI at `http://127.0.0.1:8000` or replace that base URL with the port you selected. Swagger UI is at `/docs`.
+
+## Before testing
+
+1. Start PostgreSQL and Redis (`docker compose up -d db redis`).
+2. Apply migrations (`alembic upgrade head`).
+3. Start the API (`uvicorn app.main:app --reload --host 127.0.0.1 --port 8000`).
+4. Start a Celery worker in a second terminal (`celery -A app.core.celery_app:celery_app worker --pool=solo --loglevel=INFO`).
+5. Check `GET /ready`. Expect HTTP `200` and `{"status":"ready"}`.
+
+The worker is needed for resume extraction and OCR. The API can accept an upload without it, but a batch will not progress through processing.
+
+## 1. Register a recruiter
+
+Use `POST /api/v1/auth/register` with JSON:
+
+```json
+{
+  "full_name": "Taylor Recruiter",
+  "email": "taylor@example.com",
+  "password": "a-long-test-password"
+}
+```
+
+Expected: HTTP `201`, with `id`, `full_name`, `email`, `role: "recruiter"`, and `is_active: true`. The response must not contain a password or password hash. Passwords must be 12–128 characters. Re-registering the same email should return `409`.
+
+## 2. Log in and authorize Swagger
+
+Use `POST /api/v1/auth/login` with **form data** (not JSON):
+
+| Field | Value |
+| --- | --- |
+| `username` | `taylor@example.com` |
+| `password` | The password used at registration |
+
+Expected: HTTP `200`, an `access_token`, `token_type: "bearer"`, expiration seconds, and the user record. The response also sets an HttpOnly refresh-token cookie.
+
+In Swagger, click **Authorize** and provide the same email and password in the OAuth2 form. Swagger sends the access token on protected API requests. Invalid credentials should return `401`; an inactive account should return `403`.
+
+## 3. Confirm the authenticated user
+
+Call `GET /api/v1/auth/me`.
+
+Expected: HTTP `200` and the logged-in user's ID, name, email, role, and active state. Without a bearer token, expect `401`.
+
+## 4. List existing batches
+
+Call `GET /api/v1/resumes/batches`.
+
+Expected: HTTP `200` with an array. A newly registered recruiter may receive an empty array. Recruiters see only batches they own; admins can see all batches.
+
+## 5. Upload resumes
+
+Call `POST /api/v1/resumes/upload` as an authorized recruiter. In Swagger, add one or more files under the `files` field. PDF, DOCX, and ZIP are supported. `batch_name` is optional. `job_description_id` is also optional; job-description APIs are not implemented yet.
+
+Expected: HTTP `201` with a `data` object containing `batch_id`, `total_files`, `queued_files`, `status`, and `resume_ids`. For a valid upload, `status` should initially be `queued`. The API returns before extraction finishes.
+
+Try a valid PDF, DOCX, and ZIP with supported documents inside. An unsupported or mismatched file should appear in `rejected_files`, or the request should return `400` if no usable resume remains. Oversized requests should return `413`. Hiring managers and unauthenticated users cannot upload (`403` and `401`, respectively).
+
+## 6. Poll batch progress and resume status
+
+Use the returned batch ID:
+
+1. `GET /api/v1/resumes/batches/{batch_id}` — expect `200` with batch counts, status, and `progress_percentage`.
+2. `GET /api/v1/resumes/batches/{batch_id}/resumes` — expect `200` with `items`, `total`, `limit`, and `offset`.
+3. `GET /api/v1/resumes/{resume_id}` — expect `200` with file metadata and processing status.
+
+Refresh these requests while the worker runs. A normal document should eventually reach `completed`; an extraction failure should reach `failed` with an error message. A user who does not own the batch should get `404` for that batch and its resumes.
+
+## 7. Read extracted text
+
+After a resume reaches `completed`, call `GET /api/v1/resumes/{resume_id}/extracted-text`.
+
+Expected: HTTP `200` with structured extracted content. PDF output preserves page numbers; DOCX output preserves section/paragraph structure and does not invent page numbers. Before extraction completes, expect `409`.
+
+For OCR coverage, upload an image-only/scanned PDF and verify that processing completes with an OCR extraction method in the resume metadata or extracted document data. Mixed PDFs can use both normal extraction and OCR.
+
+## 8. Retry a failed resume (optional)
+
+Only use this with a resume whose status is `failed`:
+
+- `POST /api/v1/resumes/{resume_id}/retry`
+- Or `POST /api/v1/resumes/batches/{batch_id}/retry-failed`
+
+Expected: HTTP `202` and `status: "retry_queued"`. Retrying a non-failed resume should return `409`. The Celery worker must be running for the retry to execute.
+
+## 9. Check role and ownership restrictions
+
+Register a second recruiter and log in as that user. Request the first recruiter's batch ID. Expect `404`; private batch existence should not be disclosed. Recruiters can manage only their own batches. Hiring managers can read batches they own but cannot upload, retry, or delete resumes. Admins can access all batches.
+
+To create a user with a selected role, first bootstrap an admin once with `python -m app.cli create-admin`, log in as that admin, and call `POST /api/v1/auth/users`. A recruiter attempting this endpoint should receive `403`. Admins can update a user with `PATCH /api/v1/auth/users/{user_id}`.
+
+## 10. Refresh and logout
+
+The login response sets the refresh cookie. In a browser-based Swagger session, call `POST /api/v1/auth/refresh`; expect `200`, a new access token, and a rotated refresh cookie. The browser should send and store the HttpOnly cookie automatically. Reusing an old rotated refresh token should return `401` and revoke that token family.
+
+Call `POST /api/v1/auth/logout` with a valid access token. Expect HTTP `204`. A later refresh using the revoked cookie should return `401`. The access token may remain usable until its short expiration time.
+
+## 11. Identity approval endpoint (limited current scope)
+
+`POST /api/v1/identity-approvals/{resume_id}` accepts:
+
+```json
+{
+  "grantee_user_id": "optional-user-uuid-or-null",
+  "reason": "Candidate shortlisted with recruiter approval"
+}
+```
+
+Expected: HTTP `201` for an admin or the recruiter who owns the resume's batch. This records an explicit approval. The identity reveal endpoint itself is not implemented yet, so approval does not return candidate identity data.
+
+## 12. Follow ingestion in the logs
+
+Events are JSON and deliberately omit original filenames, resume text, hashes, and candidate PII. Correlate them with `batch_id`, `resume_id`, and (for multi-file uploads) `input_index`.
+
+- When the API runs locally, watch the terminal running Uvicorn.
+- When the worker runs locally, watch the terminal running Celery.
+- For Docker services, use `docker compose logs -f api worker`.
+
+An ordinary upload should produce API events in roughly this order:
+
+1. `resume_upload_started`
+2. `resume_upload_file_received`
+3. `resume_upload_file_staged`
+4. `resume_upload_file_validated`
+5. For ZIPs, `resume_zip_extraction_started`, `resume_zip_extraction_completed`, and per-entry validation/rejection events.
+6. `resume_record_persisted` for each accepted resume, followed by `resume_upload_database_commit_completed`.
+7. `resume_batch_enqueue_started` and `resume_batch_enqueued`.
+
+The worker should then emit `resume_batch_tasks_dispatched`, `resume_processing_started`, and `resume_text_extraction_started`. On success it emits `resume_text_extraction_completed`, `resume_extracted_text_saved`, and `resume_processing_completed`. The extraction event reports counts and methods, not extracted text. OCR failures are reported as `resume_ocr_page_failed` with a page number and error type; the resume may still become `completed` with empty text if OCR failed and no native text was available. In that case, inspect the worker runtime and OCR dependency/model setup.
+
+Rejected inputs emit `resume_upload_file_rejected`, `resume_zip_extraction_failed`, or `resume_zip_entry_rejected`, with a safe reason code and stage. A queue outage emits `resume_batch_enqueue_failed`; a worker extraction error emits `resume_processing_error`.
+
+Status and follow-up API calls are also logged as `resume_batches_listed`, `resume_batch_status_read`, `resume_batch_items_read`, `resume_status_read`, and `resume_extracted_text_read`. Retry and delete requests emit `resume_retry_requested`, `resume_batch_retry_requested`, and `resume_deleted` after the corresponding operation is accepted/completed.
+
+Example event (IDs and numeric values will differ):
+
+```json
+{"event":"resume_text_extraction_completed","resume_id":"...","batch_id":"...","extraction_method":"pymupdf","page_count":2,"extracted_character_count":3480,"ocr_page_count":1,"ocr_failed_page_count":0,"extraction_duration_ms":812,"ocr_duration_ms":0}
+```
+
+## Endpoint quick reference
+
+| Order | Method and path | Expected success |
+| --- | --- | --- |
+| 1 | `POST /api/v1/auth/register` | `201` recruiter created |
+| 2 | `POST /api/v1/auth/login` | `200` access token; refresh cookie set |
+| 3 | `GET /api/v1/auth/me` | `200` current user |
+| 4 | `GET /api/v1/resumes/batches` | `200` owned batches |
+| 5 | `POST /api/v1/resumes/upload` | `201` queued batch and resume IDs |
+| 6 | `GET /api/v1/resumes/batches/{batch_id}` | `200` current counts/progress |
+| 7 | `GET /api/v1/resumes/batches/{batch_id}/resumes` | `200` resume statuses |
+| 8 | `GET /api/v1/resumes/{resume_id}` | `200` resume metadata |
+| 9 | `GET /api/v1/resumes/{resume_id}/extracted-text` | `200` after completion; otherwise `409` |
+| Optional | Retry endpoints | `202` only for failed resume(s) |
+| Optional | `POST /api/v1/auth/refresh` | `200` rotated access/refresh tokens |
+| Optional | `POST /api/v1/auth/logout` | `204` refresh token revoked |
+
+## Automated regression tests
+
+From the project root, run:
+
+```powershell
+python -m pytest tests -q -p no:cacheprovider
+```
+
+The tests use mocked database/worker dependencies where appropriate; the upload-to-extraction path should also be checked manually with PostgreSQL, Redis, and a running Celery worker as described above.
