@@ -39,6 +39,8 @@ from app.services.anonymization import (
     map_orig_to_anon_offset,
     verify_anonymized_text,
 )
+from app.services.anonymization.pii_detector import PIIDetector
+from app.services.anonymization.redaction_rules import DEMOGRAPHIC_LABELED_REGEX
 from app.tasks import resume_tasks
 
 
@@ -476,3 +478,19 @@ def test_celery_anonymize_resume_task_and_idempotency(monkeypatch, tmp_path):
     second = resume_tasks.anonymize_resume.apply(args=[str(resume_id)], throw=True).get()
     assert second["status"] == "completed"
     assert second["idempotent"] is True
+
+
+def test_presidio_location_in_header_requires_address_cue():
+    detector = PIIDetector()
+    skills = "Skills: SAS, R, Git/GitHub, Django, Flask, Tableau, UI/UX"
+    assert detector._map_presidio_entity("LOCATION", "Tableau", skills.index("Tableau"), skills.index("Tableau") + len("Tableau"), len(skills), skills) is None
+
+    address = "Location: Cambridge"
+    assert detector._map_presidio_entity("LOCATION", "Cambridge", address.index("Cambridge"), len(address), len(address), address) == "ADDRESS"
+
+
+def test_demographic_label_rule_does_not_match_age_inside_single_page_application():
+    assert DEMOGRAPHIC_LABELED_REGEX.search("Single-page-Application (SPA)") is None
+    match = DEMOGRAPHIC_LABELED_REGEX.search("\nAge: 35\nSkills: Python")
+    assert match is not None
+    assert match.group(1) == "35"

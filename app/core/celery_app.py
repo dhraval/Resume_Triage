@@ -15,7 +15,7 @@ celery_app = Celery(
     "resume_triage",
     broker=settings.redis_url,
     backend=settings.celery_result_backend,
-    include=["app.tasks.resume_tasks"],
+    include=["app.tasks.resume_tasks", "app.tasks.experience_tasks"],
 )
 celery_app.conf.update(
     accept_content=["json"],

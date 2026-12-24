@@ -10,6 +10,9 @@ from app.core.upload_limits import UploadBodyLimitMiddleware
 from app.api.routes.resumes import router as resumes_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.identity_access import router as identity_access_router
+from app.api.routes.job_descriptions import router as job_descriptions_router
+from app.api.routes.extraction import router as extraction_router
+from app.api.routes.candidates import router as candidates_router
 
 configure_logging()
 app = FastAPI(title=settings.app_name, version="0.1.0", debug=settings.debug)
@@ -21,6 +24,9 @@ app.add_middleware(
 app.include_router(resumes_router, prefix=settings.api_v1_prefix)
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
 app.include_router(identity_access_router, prefix=settings.api_v1_prefix)
+app.include_router(job_descriptions_router, prefix=settings.api_v1_prefix)
+app.include_router(extraction_router, prefix=settings.api_v1_prefix)
+app.include_router(candidates_router, prefix=settings.api_v1_prefix)
 
 
 @app.get("/health", tags=["health"])

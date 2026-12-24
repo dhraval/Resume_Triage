@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.config import settings
 from app.core.telemetry import log_event
 from app.models import Resume
 from app.services.anonymization.pii_detector import PIIDetector, PIISpan, pii_detector
@@ -134,11 +135,37 @@ def scan_residual_pii(text: str, *, known_identity: dict[str, Any] | None = None
     return sorted(set(findings))
 
 
-def verify_anonymized_text(text: str, *, known_identity: dict[str, Any] | None = None) -> None:
+def verify_anonymized_text(text: str, *, known_identity: dict[str, Any] | None = None, resume_id: str | None = None) -> None:
     if not isinstance(text, str) or not text.strip():
         raise PrivacyBoundaryError("anonymized text is empty or missing")
     findings = scan_residual_pii(text, known_identity=known_identity)
+    # Phase 4 makes a second, independent detector pass at the external-AI boundary.
+    # This catches configured institutions, address/location entities, graduation years,
+    # and person names that the lightweight residual regex scan does not cover.
+    try:
+        residual_spans = pii_detector.detect(text, RedactionConfig.from_settings())
+    except Exception as exc:
+        raise PrivacyBoundaryError("PII verification is unavailable; external AI access denied") from exc
+    sensitive_types = {
+        "CANDIDATE_NAME", "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "ADDRESS",
+        "LINKEDIN_URL", "GITHUB_URL", "PORTFOLIO_URL", "INSTITUTION",
+        "GRADUATION_YEAR", "DATE_OF_BIRTH", "DEMOGRAPHIC_PROXY",
+    }
+    sensitive_spans = [span for span in residual_spans if span.entity_type in sensitive_types]
+    findings.extend(span.entity_type for span in sensitive_spans)
+    findings = sorted(set(findings))
     if findings:
+        if settings.app_env == "development":
+            # Offsets and detector metadata help locate false positives without
+            # printing resume text, names, addresses, or other personal content.
+            logger.warning(
+                "local_privacy_boundary_diagnostic resume_id=%s regex_findings=%s residual_spans=%s",
+                resume_id,
+                scan_residual_pii(text, known_identity=known_identity),
+                [{"type": span.entity_type, "start": span.start, "end": span.end,
+                  "detector": span.detector, "rule": span.rule_name,
+                  "confidence": round(float(span.confidence), 3)} for span in sensitive_spans],
+            )
         raise PrivacyBoundaryError(f"residual PII detected in anonymized text: {', '.join(findings)}")
 
 
@@ -281,6 +308,12 @@ class AnonymizationService:
             )
 
         anon_full_text = "".join(anon_parts)
+        if settings.app_env == "development":
+            logger.info(
+                "local_anonymization_diagnostic redaction_counts=%s residual_regex_findings=%s",
+                dict(counts_by_type),
+                scan_residual_pii(anon_full_text),
+            )
 
         identity_payload: dict[str, Any] = {
             "candidate_alias": active_config.candidate_alias,
@@ -412,7 +445,7 @@ def assert_resume_anonymized_for_ai(resume: Resume, *, known_identity: dict[str,
     if not stats.get("residual_pii_check_passed"):
         raise PrivacyBoundaryError("anonymized artifact failed residual PII verification")
 
-    verify_anonymized_text(artifact.get("full_text", ""), known_identity=known_identity)
+    verify_anonymized_text(artifact.get("full_text", ""), known_identity=known_identity, resume_id=str(resume.id))
     return artifact
 
 

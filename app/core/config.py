@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,9 +26,17 @@ class Settings(BaseSettings):
     openrouter_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-20b"
-    groq_api_base_url: str = "https://api.groq.com/openai/v1"
-    ai_request_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    # The installed Groq SDK appends `/openai/v1/...` to this host.
+    groq_api_base_url: str = "https://api.groq.com"
+    groq_max_retries: int = Field(default=3, ge=0, le=10)
+    groq_timeout: int = Field(default=60, ge=5, le=300)
+    jd_extraction_enabled: bool = True
+    resume_extraction_enabled: bool = True
+    resume_extraction_chunk_size: int = Field(default=3000, ge=1000, le=30000)
+    resume_extraction_chunk_overlap: int = Field(default=500, ge=0, le=5000)
+    ai_extraction_version: str = Field(default="1", validation_alias=AliasChoices("EXTRACTION_VERSION", "AI_EXTRACTION_VERSION"))
     ai_max_resume_chars: int = Field(default=50000, ge=1000, le=500000)
+    experience_calculation_version: str = "1"
     pii_encryption_key: SecretStr | None = None
     pii_encryption_key_id: str = "local-v1"
     pii_institution_names: str = ""

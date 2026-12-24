@@ -101,6 +101,12 @@ class StorageService:
         with self._path(key).open("r", encoding="utf-8") as source:
             return json.load(source)
 
+    def read_json(self, key: str) -> dict:
+        return self._read_json(key)
+
+    def write_json(self, key: str, payload: dict) -> str:
+        return self._write_json(key, "ai-", payload)
+
     def write_extracted(self, batch_id: UUID, resume_id: UUID, payload: dict) -> str:
         key = f"extracted/batches/{batch_id}/{resume_id}/extracted_text.json"
         return self._write_json(key, "extract-", payload)
@@ -129,13 +135,11 @@ class StorageService:
             self._path(key).unlink(missing_ok=True)
 
     def delete_resume_directory(self, batch_id: UUID, resume_id: UUID) -> None:
-        for area in ("extracted", "anonymized"):
-            directory = self._path(f"{area}/batches/{batch_id}/{resume_id}")
+        for key in (f"extracted/batches/{batch_id}/{resume_id}", f"anonymized/batches/{batch_id}/{resume_id}", f"ai-cache/resumes/{resume_id}"):
+            directory = self._path(key)
             if directory.exists():
-                for item in directory.iterdir():
-                    if item.is_file():
-                        item.unlink()
-                directory.rmdir()
+                import shutil
+                shutil.rmtree(directory)
 
 
 storage = StorageService()

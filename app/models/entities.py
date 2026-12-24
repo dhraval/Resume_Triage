@@ -3,7 +3,7 @@ import uuid
 from datetime import date, datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -85,6 +85,11 @@ class JobDescription(TimestampMixin, Base):
     extraction_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
     extraction_model: Mapped[str | None] = mapped_column(String(150))
     requirements_version: Mapped[str | None] = mapped_column(String(50))
+    company_name: Mapped[str | None] = mapped_column(String(250))
+    department: Mapped[str | None] = mapped_column(String(150))
+    location: Mapped[str | None] = mapped_column(String(250))
+    employment_type: Mapped[str | None] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(30), default="draft", server_default="draft", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     owner: Mapped[User] = relationship(back_populates="job_descriptions")
     batches: Mapped[list["ResumeBatch"]] = relationship(back_populates="job_description")
@@ -169,6 +174,7 @@ class CandidateIdentityMapping(TimestampMixin, Base):
 
 class CandidateProfile(TimestampMixin, Base):
     __tablename__ = "candidate_profiles"
+    __table_args__ = (Index("ix_candidate_profiles_experience_status", "experience_calculation_status"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     resume_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("resumes.id", ondelete="CASCADE"), unique=True, nullable=False)
@@ -176,8 +182,25 @@ class CandidateProfile(TimestampMixin, Base):
     summary: Mapped[str | None] = mapped_column(Text)
     extracted_data: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     experience_months: Mapped[int | None] = mapped_column(Integer)
+    total_experience_days: Mapped[int | None] = mapped_column(Integer)
+    total_experience_years: Mapped[int | None] = mapped_column(Integer)
+    total_experience_months: Mapped[int | None] = mapped_column(Integer)
+    display_experience: Mapped[str | None] = mapped_column(String(100))
+    experience_calculation_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
+    experience_calculated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    experience_as_of_date: Mapped[date | None] = mapped_column(Date)
+    experience_calculation_version: Mapped[str | None] = mapped_column(String(50))
+    experience_source_hash: Mapped[str | None] = mapped_column(String(64))
+    valid_employment_records: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    invalid_employment_records: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    uncertain_employment_records: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    merged_periods: Mapped[list[dict]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False)
+    career_gaps: Mapped[list[dict]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False)
     extraction_version: Mapped[str | None] = mapped_column(String(100))
     extraction_model: Mapped[str | None] = mapped_column(String(150))
+    extraction_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
+    current_job_title: Mapped[str | None] = mapped_column(String(250))
+    career_domain: Mapped[str | None] = mapped_column(String(250))
     shortlisted: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     shortlisted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     shortlisted_by_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
@@ -194,7 +217,7 @@ class CandidateProfile(TimestampMixin, Base):
 class CandidateFact(TimestampMixin, Base):
     """One extracted item with independently verifiable source evidence."""
     __tablename__ = "candidate_facts"
-    __table_args__ = (Index("ix_candidate_facts_profile_kind", "profile_id", "kind"), Index("ix_candidate_facts_resume_page", "resume_id", "page_number"))
+    __table_args__ = (Index("ix_candidate_facts_profile_kind", "profile_id", "kind"), Index("ix_candidate_facts_resume_page", "resume_id", "page_number"), UniqueConstraint("profile_id", "kind", "content_hash", name="uq_candidate_facts_profile_kind_hash"))
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("candidate_profiles.id", ondelete="CASCADE"), nullable=False)
@@ -208,6 +231,7 @@ class CandidateFact(TimestampMixin, Base):
     char_end: Mapped[int | None] = mapped_column(Integer)
     extraction_method: Mapped[str] = mapped_column(String(50), nullable=False)
     verification_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     profile: Mapped[CandidateProfile] = relationship(back_populates="facts")
 
 
@@ -224,6 +248,12 @@ class AuditLog(TimestampMixin, Base):
 
 class EmploymentHistory(TimestampMixin, Base):
     __tablename__ = "employment_history"
+    __table_args__ = (
+        CheckConstraint("calculation_status IN ('pending', 'included', 'uncertain', 'invalid')", name="ck_employment_history_calculation_status"),
+        UniqueConstraint("evidence_fact_id", name="uq_employment_history_evidence_fact"),
+        Index("ix_employment_history_evidence_fact", "evidence_fact_id"),
+        Index("ix_employment_history_profile_dates", "profile_id", "start_date", "end_date"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     profile_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("candidate_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -231,8 +261,17 @@ class EmploymentHistory(TimestampMixin, Base):
     title: Mapped[str | None] = mapped_column(String(250))
     start_date: Mapped[date | None] = mapped_column(Date)
     end_date: Mapped[date | None] = mapped_column(Date)
-    is_current: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_current: Mapped[bool | None] = mapped_column(Boolean, default=None, nullable=True)
     description: Mapped[str | None] = mapped_column(Text)
+    raw_start_date: Mapped[str | None] = mapped_column(String(100))
+    raw_end_date: Mapped[str | None] = mapped_column(String(100))
+    responsibilities: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False)
+    technologies_used: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"), nullable=False)
+    evidence_fact_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("candidate_facts.id", ondelete="SET NULL"))
+    duration_days: Mapped[int | None] = mapped_column(Integer)
+    display_duration: Mapped[str | None] = mapped_column(String(100))
+    calculation_status: Mapped[str] = mapped_column(String(30), default="pending", server_default="pending", nullable=False)
+    calculation_note: Mapped[str | None] = mapped_column(Text)
     profile: Mapped[CandidateProfile] = relationship(back_populates="employment_history")
 
 

@@ -1,4 +1,5 @@
 import logging
+import random
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.telemetry import log_event
 from app.models import (
+    APIUsageMetric,
     CandidateIdentityMapping,
     CandidateProfile,
     ProcessingJob,
@@ -33,6 +35,10 @@ from app.services.document_errors import InvalidResumeError
 from app.services.extraction_service import extraction_service
 from app.services.extraction_version import EXTRACTION_STEP, EXTRACTION_VERSION
 from app.services.storage_service import storage
+from app.services.ai.groq_provider import ProviderError
+from app.services.jd_extraction_service import extract_jd_requirements as run_jd_extraction, has_substantive_requirements
+from app.services.resume_extraction_service import extract_resume_profile as run_resume_extraction
+from app.models import JobDescription
 
 logger = logging.getLogger(__name__)
 def _job_for(db, resume_id: uuid.UUID, step: str = EXTRACTION_STEP) -> ProcessingJob:
@@ -441,3 +447,105 @@ def retry_failed_resume(resume_id: str) -> dict:
     process_resume.apply_async(args=[resume_id], task_id=f"resume:{resume_id}:{EXTRACTION_STEP}:retry")
     log_event(logger, logging.INFO, "resume_retry_enqueued", resume_id=resume_id, batch_id=str(resume.batch_id), retry_count=resume.retry_count)
     return {"resume_id": resume_id, "status": "queued"}
+
+
+@celery_app.task(bind=True, name="app.tasks.extract_jd_requirements", max_retries=settings.groq_max_retries)
+def extract_jd_requirements_task(self, jd_id: str) -> dict:
+    jd_uuid = uuid.UUID(jd_id)
+    with SessionLocal() as db:
+        jd = db.get(JobDescription, jd_uuid)
+        if jd is None:
+            return {"job_description_id": jd_id, "status": "missing"}
+        if (jd.extraction_status == "completed" and jd.requirements_version == settings.ai_extraction_version
+                and jd.extraction_model == settings.groq_model and has_substantive_requirements(jd.requirements)):
+            return {"job_description_id": jd_id, "status": "completed", "idempotent": True}
+        jd.extraction_status = "processing"
+        db.commit()
+        try:
+            result = run_jd_extraction(db, jd)
+            db.commit()
+            return {"job_description_id": jd_id, "status": "completed", "requirements": result}
+        except ProviderError as exc:
+            db.rollback()
+            jd = db.get(JobDescription, jd_uuid)
+            db.add(APIUsageMetric(provider="groq", model_name=settings.groq_model, operation="jd_requirements", succeeded=False, error_code=exc.code))
+            if jd:
+                jd.extraction_status = "failed" if not exc.retryable or self.request.retries >= settings.groq_max_retries else "processing"
+                db.commit()
+            if exc.retryable and self.request.retries < settings.groq_max_retries:
+                raise self.retry(exc=exc, countdown=exc.retry_after or min(2 ** (self.request.retries + 1), 60) + random.random() * 2)
+            raise
+        except Exception:
+            db.rollback()
+            jd = db.get(JobDescription, jd_uuid)
+            db.add(APIUsageMetric(provider="groq", model_name=settings.groq_model, operation="jd_requirements", succeeded=False, error_code="invalid_output"))
+            if jd:
+                jd.extraction_status = "failed"
+                db.commit()
+            raise
+
+
+@celery_app.task(bind=True, name="app.tasks.extract_resume_profile", max_retries=settings.groq_max_retries)
+def extract_resume_profile_task(self, resume_id: str) -> dict:
+    resume_uuid = uuid.UUID(resume_id)
+    with SessionLocal() as db:
+        resume = db.scalar(select(Resume).where(Resume.id == resume_uuid).with_for_update())
+        if resume is None:
+            return {"resume_id": resume_id, "status": "missing"}
+        if resume.ai_extraction_status == "completed" and resume.profile and resume.profile.extraction_version == settings.ai_extraction_version and resume.profile.extraction_model == settings.groq_model:
+            return {"resume_id": resume_id, "status": "completed", "idempotent": True}
+        if resume.anonymization_status != "completed":
+            resume.ai_extraction_status = "failed"
+            resume.ai_extraction_error = "anonymization is not complete"
+            db.commit()
+            return {"resume_id": resume_id, "status": "failed", "error": "anonymization_required"}
+        resume.ai_extraction_status = "processing"
+        resume.ai_extraction_error = None
+        if resume.profile:
+            resume.profile.extraction_status = "processing"
+        db.commit()
+        try:
+            profile = run_resume_extraction(db, resume)
+            db.commit()
+            profile_id = profile.id
+            try:
+                celery_app.send_task("app.tasks.calculate_candidate_experience", args=[str(profile_id)])
+            except Exception as dispatch_error:
+                log_event(logger, logging.ERROR, "candidate_experience_enqueue_failed", resume_id=resume_id, profile_id=str(profile_id), error_type=type(dispatch_error).__name__)
+            return {"resume_id": resume_id, "status": "completed", "profile_id": str(profile_id)}
+        except ProviderError as exc:
+            db.rollback()
+            resume = db.get(Resume, resume_uuid)
+            db.add(APIUsageMetric(provider="groq", model_name=settings.groq_model, operation="resume_profile", succeeded=False, error_code=exc.code))
+            if resume:
+                resume.ai_extraction_status = "failed" if not exc.retryable or self.request.retries >= settings.groq_max_retries else "queued"
+                resume.ai_extraction_error = f"AI provider error ({exc.code})"
+                if resume.profile:
+                    resume.profile.extraction_status = resume.ai_extraction_status
+                db.commit()
+            if exc.retryable and self.request.retries < settings.groq_max_retries:
+                raise self.retry(exc=exc, countdown=exc.retry_after or min(2 ** (self.request.retries + 1), 60) + random.random() * 2)
+            raise
+        except Exception as exc:
+            db.rollback()
+            resume = db.get(Resume, resume_uuid)
+            db.add(APIUsageMetric(provider="groq", model_name=settings.groq_model, operation="resume_profile", succeeded=False, error_code="invalid_output" if isinstance(exc, ValueError) else type(exc).__name__))
+            if resume:
+                resume.ai_extraction_status = "failed"
+                resume.ai_extraction_error = f"Extraction failed ({type(exc).__name__})"
+                if resume.profile:
+                    resume.profile.extraction_status = "failed"
+                db.commit()
+            raise
+
+
+@celery_app.task(name="app.tasks.process_resume_extraction_batch")
+def process_resume_extraction_batch(batch_id: str) -> dict:
+    batch_uuid = uuid.UUID(batch_id)
+    with SessionLocal() as db:
+        if db.get(ResumeBatch, batch_uuid) is None:
+            return {"batch_id": batch_id, "status": "missing", "queued": 0}
+        ids = list(db.scalars(select(Resume.id).where(Resume.batch_id == batch_uuid, Resume.anonymization_status == "completed", Resume.ai_extraction_status.in_(["pending", "queued", "failed"]))))
+    for resume_uuid in ids:
+        extract_resume_profile_task.apply_async(args=[str(resume_uuid)], task_id=f"resume:{resume_uuid}:ai-extract:{settings.ai_extraction_version}")
+    return {"batch_id": batch_id, "status": "dispatched", "queued": len(ids)}

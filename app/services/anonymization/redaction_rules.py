@@ -357,7 +357,7 @@ INSTITUTION_ACRONYM_REGEX = re.compile(
     r"\b(?:IIT|NIT|IIIT|IIM|BITS|MIT|NITK)\s+[A-Z][A-Za-z\-]+(?:\s+[A-Z][A-Za-z\-]+)?\b"
 )
 DEMOGRAPHIC_LABELED_REGEX = re.compile(
-    r"(?:Gender|Sex|Marital\s+Status|Nationality|Citizenship|Religion|Ethnicity|Race|Age|Visa\s+Status|Father(?:'s)?\s+Name|Mother(?:'s)?\s+Name)\s*[:\-]\s*([^\n|;]+)",
+    r"(?:^|[\n|;])\s*(?:Gender|Sex|Marital\s+Status|Nationality|Citizenship|Religion|Ethnicity|Race|Age|Visa\s+Status|Father(?:'s)?\s+Name|Mother(?:'s)?\s+Name)\s*[:\-]\s*([^\n|;]+)",
     re.IGNORECASE,
 )
 NAME_LABELED_REGEX = re.compile(

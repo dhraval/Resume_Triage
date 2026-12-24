@@ -356,7 +356,12 @@ class PIIDetector:
             if line_end == -1:
                 line_end = len(full_text)
             line_text = full_text[line_start:line_end]
-            if start <= header_end_offset or ADDRESS_CUE_REGEX.search(line_text):
+            # A location-like token near the top of a resume is not enough to
+            # classify it as an address: skill sections often contain place names
+            # (for example product/technology names recognized by spaCy). Require
+            # an address cue on the same line. Explicit city/postal patterns are
+            # handled independently by the regex rules.
+            if ADDRESS_CUE_REGEX.search(line_text):
                 if len(matched.strip()) >= 3 and not is_protected_text(matched):
                     return "ADDRESS"
             return None

@@ -102,11 +102,11 @@ For local processes, `.env` uses `localhost` and PostgreSQL host port `5433`. Th
 
 ## Configuration
 
-Settings are loaded from environment variables (see `.env.example`). Phase 2 upload, archive, OCR, storage, processing timeout, retry, and worker concurrency limits are configurable there. `DATABASE_URL` is a SQLAlchemy psycopg URL. `GROQ_API_KEY`, `GEMINI_API_KEY`, and `OPENROUTER_API_KEY` are reserved for later AI phases; no resume content is sent to an AI service in Phase 2.
+Settings are loaded from environment variables (see `.env.example`). Upload, archive, OCR, storage, processing, anonymization, and AI extraction limits are configurable there. `DATABASE_URL` is a SQLAlchemy psycopg URL. Phase 4 sends only text from a verified anonymized artifact to Groq; API keys and source resume content are never logged.
 
 ## Current scope
 
-Phase 1 and Phase 2 include the FastAPI foundation, PostgreSQL/pgvector schema and migrations, Redis readiness, asynchronous upload/processing, persistent local storage, PDF/DOCX extraction, ZIP safeguards, and RapidOCR fallback. JWT authentication and RBAC are implemented in migration `0006`. PII anonymization, AI extraction, embeddings, and candidate matching remain future work. No React project is present, so auth currently exposes backend endpoints only.
+Phases 1–5 include the FastAPI foundation, PostgreSQL/pgvector schema and migrations, Redis/Celery, asynchronous resume ingestion/OCR, JWT/RBAC, PII anonymization, job-description CRUD, Groq structured extraction from anonymized resumes, and deterministic experience calculation. Embeddings, vector search, scoring, ranking, and the React dashboard are later phases. No React frontend is present in this repository.
 
 ### Phase 2 resume ingestion
 
@@ -156,13 +156,29 @@ The React application does not exist in this repository yet, so browser auth sta
 
 Run all Phase 2 tests with `python -m pytest tests -q -p no:cacheprovider`. OCR tests use a mocked recognizer; the local RapidOCR smoke check was also run against an image-only PDF. Full worker/container execution requires Docker Desktop and the configured PostgreSQL/Redis services.
 
-#Admin User
-user - admin
-password - Admin@123456
-
-#Recruiter
-recruiter@mailinator.com
-Admin@123456
-
 RESUME DATASET
 https://www.kaggle.com/datasets/hadikp/resume-data-pdf
+
+## Phase 4: job descriptions and structured extraction
+
+Apply the additive migration with `alembic upgrade head` locally or `docker compose up --build -d` (the API container applies migrations at startup). Set `GROQ_API_KEY` in `.env`; `GROQ_MODEL`, `GROQ_TIMEOUT`, and `GROQ_MAX_RETRIES` configure the provider. Extraction can be disabled with `JD_EXTRACTION_ENABLED=false` or `RESUME_EXTRACTION_ENABLED=false`.
+
+Start PostgreSQL and Redis, the API, and a Celery worker. Create a recruiter and authenticate in Swagger. Recruiters can manage only their own job descriptions and resume batches; admins can access all. Hiring managers have read access but cannot edit or trigger extraction.
+
+Job-description APIs are `POST/GET /api/v1/job-descriptions`, `GET/PUT/DELETE /api/v1/job-descriptions/{jd_id}`, `POST /api/v1/job-descriptions/{jd_id}/extract`, `GET /api/v1/job-descriptions/{jd_id}/requirements`, and `PUT /api/v1/job-descriptions/{jd_id}/requirements`. Extraction is asynchronous; poll `extraction_status`. Manual requirement edits do not alter the original description.
+
+Resume extraction APIs are `POST /api/v1/resumes/{resume_id}/extract`, `GET /api/v1/resumes/{resume_id}/profile`, `GET /api/v1/resumes/{resume_id}/extraction-status`, `POST /api/v1/resumes/batches/{batch_id}/extract`, `GET /api/v1/resumes/batches/{batch_id}/extraction-status`, and `POST /api/v1/resumes/{resume_id}/retry-extraction`. Anonymization must be `completed` before extraction can be queued. Facts include evidence snippets and backend-derived offsets; unsupported quotes are marked `rejected`.
+
+Resume chunks are cached by anonymized content hash and extraction version under `storage/ai-cache`, so retries can reuse completed model responses. Deleting the resume removes its cache files. `api_usage_metrics` records model, operation, token counts (when returned), latency, success, and error code. This phase does not generate embeddings or candidate scores.
+
+See [API_TESTING_GUIDE.md](API_TESTING_GUIDE.md) for request examples and expected status transitions.
+
+## Phase 5: deterministic experience calculation
+
+Apply the additive migration with `alembic upgrade head` locally or rebuild/start the API container so its startup migration advances to `0009_deterministic_experience`. After Phase 4 resume extraction completes, a Celery task calculates employment durations without calling an AI provider. The task can also be requested manually through the candidate experience API.
+
+Employment source facts remain in `candidate_facts` with their original date strings and evidence. `employment_history` stores a normalized, evidence-linked projection with the original date text retained. Unsupported or missing dates are left uncertain; dates are not invented.
+
+Date-only values use their exact day. Month-only start dates use the first of that month; month-only end dates include the entire month. Employment intervals are represented internally as half-open intervals, with the stated end date included. Overlapping and directly adjacent periods are merged before total days are counted. Career gaps are informational. Exact elapsed days are authoritative; year/month display uses complete calendar months per merged period, and leftover days are shown separately. Current roles end at the requested `as_of_date` (or the current Asia/Kolkata date).
+
+Use the `candidate_profile_id` returned by `GET /api/v1/resumes/{resume_id}/profile` with `GET /api/v1/candidates/{candidate_id}/experience`, `GET /employment-history`, or `GET /career-gaps`. `POST /api/v1/candidates/{candidate_id}/calculate-experience` supports an optional `{"as_of_date":"YYYY-MM-DD"}` body for reproducible calculations. See [API_TESTING_GUIDE.md](API_TESTING_GUIDE.md) for expected statuses and examples.
